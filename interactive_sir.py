@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
 Modelo SIR com controles interativos para ajustar parâmetros em tempo real
+Modificado para:
+ - mostrar probabilidade em tempo real de um suscetível ficar infectado
+ - mostrar probabilidade em tempo real de um infectado recuperar-se
+ - exibir tempo decorrido em HH:MM:SS
 """
 
 import vpython as vp
@@ -16,16 +20,21 @@ class ModeloSIRInterativo:
         
         # Parâmetros ajustáveis
         self.num_pessoas = 150
-        self.beta = 0.02  # Taxa de transmissão
-        self.gamma = 0.005  # Taxa de recuperação
+        self.beta = 0.02  # Taxa de transmissão (por unidade de tempo)
+        self.gamma = 0.005  # Taxa de recuperação (por unidade de tempo)
         self.raio_infeccao = 1.8
         self.velocidade_max = 0.08
         
         # Estado da simulação
         self.pessoas = []
-        self.tempo = 0
+        self.tempo_seg = 0.0       # tempo decorrido em segundos (float)
+        self.passo_count = 0       # número de frames/steps
         self.pausado = False
         self.resetar_necessario = False
+        
+        # dt por frame (coerente com vp.rate(20))
+        self.fps = 20.0
+        self.dt = 1.0 / self.fps
         
         # Criar interface
         self.criar_interface()
@@ -72,11 +81,16 @@ class ModeloSIRInterativo:
         self.scene.append_to_caption('<br><br>')
         
         # Informações em tempo real
-        self.info_tempo = vp.wtext(text='Tempo: 0')
+        self.info_tempo = vp.wtext(text='Tempo: 00:00:00')
         self.scene.append_to_caption('<br>')
         self.info_populacao = vp.wtext(text='S: 0, I: 0, R: 0')
         self.scene.append_to_caption('<br>')
         self.info_r0 = vp.wtext(text='R₀: 0.00')
+        self.scene.append_to_caption('<br>')
+        # Novas linhas: probabilidades
+        self.info_p_infeccao = vp.wtext(text='P(susc → inf | próximo passo): 0.00%')
+        self.scene.append_to_caption('<br>')
+        self.info_p_recuperacao = vp.wtext(text='P(inf → rec | próximo passo): 0.00%')
         self.scene.append_to_caption('<br><br>')
         
         # Legenda
@@ -89,7 +103,7 @@ class ModeloSIRInterativo:
         """Cria gráficos em tempo real"""
         self.grafico = vp.graph(
             title='Evolução da Epidemia (Modelo SIR)',
-            xtitle='Tempo', ytitle='Número de Pessoas',
+            xtitle='Tempo (s)', ytitle='Número de Pessoas',
             width=500, height=300
         )
         
@@ -122,7 +136,7 @@ class ModeloSIRInterativo:
                     0
                 ),
                 'estado': 'S',
-                'tempo_infeccao': 0
+                'tempo_infeccao': 0.0
             }
             self.pessoas.append(pessoa)
         
@@ -133,11 +147,10 @@ class ModeloSIRInterativo:
             self.pessoas[i]['esfera'].color = vp.color.red
         
         # Resetar tempo e gráficos
-        self.tempo = 0
+        self.tempo_seg = 0.0
+        self.passo_count = 0
         self.grafico.delete()
-        self.curva_S = vp.gcurve(graph=self.grafico, color=vp.color.blue, label='Suscetíveis')
-        self.curva_I = vp.gcurve(graph=self.grafico, color=vp.color.red, label='Infectados')
-        self.curva_R = vp.gcurve(graph=self.grafico, color=vp.color.green, label='Recuperados')
+        self.criar_graficos()
         
         self.resetar_necessario = False
     
@@ -174,14 +187,54 @@ class ModeloSIRInterativo:
         """Marca para resetar a simulação"""
         self.resetar_necessario = True
     
+    def _formatar_tempo_hhmmss(self, seconds: float) -> str:
+        """Formata segundos float em HH:MM:SS (inteiro)"""
+        total = int(seconds)
+        hh = total // 3600
+        mm = (total % 3600) // 60
+        ss = total % 60
+        return f'{hh:02d}:{mm:02d}:{ss:02d}'
+    
     def atualizar_info(self):
-        """Atualiza informações em tempo real"""
+        """Atualiza informações em tempo real e calcula probabilidades"""
         S = sum(1 for p in self.pessoas if p['estado'] == 'S')
         I = sum(1 for p in self.pessoas if p['estado'] == 'I')
         R = sum(1 for p in self.pessoas if p['estado'] == 'R')
         
-        self.info_tempo.text = f'Tempo: {self.tempo}'
-        self.info_populacao.text = f'S: {S}, I: {I}, R: {R}'
+        # Atualiza tempo formatado
+        self.info_tempo.text = f'Tempo: {self._formatar_tempo_hhmmss(self.tempo_seg)}'
+        self.info_populacao.text = f'Suscetíveis: {S}, Infectados: {I}, Recuperados: {R}'
+        
+        # Probabilidade por passo (Δt = self.dt)
+        # Probabilidade de transmissão por par (infectado-suscetível) no intervalo dt:
+        p_pair = 1.0 - math.exp(-self.beta * self.dt)
+        # Probabilidade de recuperação por infectado no intervalo dt:
+        p_rec_frame = 1.0 - math.exp(-self.gamma * self.dt)
+        
+        # Para cada suscetível, calcule n = infectados dentro do raio e p_susc = 1 - (1 - p_pair)^n
+        probs_susc = []
+        if S > 0:
+            infectados = [p for p in self.pessoas if p['estado'] == 'I']
+            for susc in (p for p in self.pessoas if p['estado'] == 'S'):
+                n = 0
+                susc_pos = susc['esfera'].pos
+                for inf in infectados:
+                    if vp.mag(inf['esfera'].pos - susc_pos) < self.raio_infeccao:
+                        n += 1
+                if n == 0:
+                    probs_susc.append(0.0)
+                else:
+                    # prob que esse susc seja infectado neste passo
+                    p_susc = 1.0 - ((1.0 - p_pair) ** n)
+                    probs_susc.append(p_susc)
+            # média dentre todos os suscetíveis
+            avg_p_susc = sum(probs_susc) / len(probs_susc) if probs_susc else 0.0
+        else:
+            avg_p_susc = 0.0
+        
+        # Atualiza textos (como porcentagem)
+        self.info_p_infeccao.text = f'Probabilidade de suscetíveis para infectados: {avg_p_susc * 100:.2f}%'
+        self.info_p_recuperacao.text = f'Probabilidade de infectados para recuperados: {p_rec_frame * 100:.2f}%'
         
         return S, I, R
     
@@ -190,7 +243,7 @@ class ModeloSIRInterativo:
         if self.pausado:
             return
         
-        # Mover pessoas
+        # Mover pessoas (mantive movimento por passo para compatibilidade)
         for pessoa in self.pessoas:
             pessoa['esfera'].pos += pessoa['velocidade']
             
@@ -200,37 +253,58 @@ class ModeloSIRInterativo:
             if abs(pessoa['esfera'].pos.y) > 10:
                 pessoa['velocidade'].y *= -1
         
-        # Verificar infecções
+        # Probabilidades por passo (dt)
+        p_pair = 1.0 - math.exp(-self.beta * self.dt)     # por par inf-susc por passo
+        p_rec_frame = 1.0 - math.exp(-self.gamma * self.dt)  # por infectado por passo
+        
+        # Verificar infecções (usando probabilidade por par)
         infectados = [p for p in self.pessoas if p['estado'] == 'I']
         suscetiveis = [p for p in self.pessoas if p['estado'] == 'S']
         
+        # Para evitar que um suscetível mude de estado e ainda infecte outros no mesmo passo,
+        # recolhemos quem vai ser infectado primeiro e atualizamos após.
+        a_infectar = []
         for infectado in infectados:
             for suscetivel in suscetiveis:
                 dist = vp.mag(infectado['esfera'].pos - suscetivel['esfera'].pos)
                 if dist < self.raio_infeccao:
-                    if random.random() < (self.beta / 20):  # Por frame
-                        suscetivel['estado'] = 'I'
-                        suscetivel['esfera'].color = vp.color.red
-                        suscetivel['tempo_infeccao'] = 0
+                    if random.random() < p_pair:
+                        a_infectar.append(suscetivel)
         
-        # Verificar recuperações
-        tempo_recuperacao = int(1 / max(self.gamma, 0.001))
+        # aplicar infecções (sem duplicatas) - versão robusta usando id()
+        seen = set()
+        for s in a_infectar:
+            sid = id(s)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            if s['estado'] == 'S':
+                s['estado'] = 'I'
+                s['esfera'].color = vp.color.red
+                s['tempo_infeccao'] = 0.0
+        
+        # Verificar recuperações (estocástico por passo)
         for pessoa in self.pessoas:
             if pessoa['estado'] == 'I':
-                pessoa['tempo_infeccao'] += 1
-                if pessoa['tempo_infeccao'] >= tempo_recuperacao:
+                # incremento de tempo de infecção (apenas informativo)
+                pessoa['tempo_infeccao'] += self.dt
+                # probabilidade de recuperar neste passo:
+                if random.random() < p_rec_frame:
                     pessoa['estado'] = 'R'
                     pessoa['esfera'].color = vp.color.green
         
-        self.tempo += 1
+        # Atualizar contadores de tempo
+        self.tempo_seg += self.dt
+        self.passo_count += 1
     
     def atualizar_graficos(self):
         """Atualiza gráficos a cada 5 passos"""
-        if self.tempo % 5 == 0:
+        if self.passo_count % 5 == 0:
             S, I, R = self.atualizar_info()
-            self.curva_S.plot(self.tempo // 5, S)
-            self.curva_I.plot(self.tempo // 5, I)
-            self.curva_R.plot(self.tempo // 5, R)
+            # usar tempo em segundos como eixo x
+            self.curva_S.plot(self.tempo_seg, S)
+            self.curva_I.plot(self.tempo_seg, I)
+            self.curva_R.plot(self.tempo_seg, R)
     
     def executar(self):
         """Loop principal da simulação"""
@@ -242,7 +316,7 @@ class ModeloSIRInterativo:
         
         try:
             while True:
-                vp.rate(20)  # 20 FPS
+                vp.rate(int(self.fps))  # FPS configurável (padronizado a 20)
                 
                 if self.resetar_necessario:
                     self.inicializar_simulacao()
